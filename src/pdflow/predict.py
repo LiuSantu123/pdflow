@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from . import structures
+from . import opendde2, structures
 from .config import get, run_command, tool_env
 from .naming import parse_header, read_fasta
 
@@ -354,6 +354,56 @@ def run_opendde(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     return _run_af3like(job, outdir, get(cfg, "predictors.opendde", {}) or {})
 
 
+def _run_opendde2_batch(
+    jobs: list[Job], outdir: Path, predictor: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    outdir = outdir.resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    batch = Path(tempfile.mkdtemp(prefix="batch-", dir=outdir))
+    inputs, output, log = batch / "inputs", batch / "output", batch / "run.log"
+    inputs.mkdir()
+    use_msa = predictor.get("use_msa", True)
+    msa = batch / "msa" if use_msa else None
+    if msa is not None:
+        msa.mkdir()
+    count = int(predictor.get("num_samples", 5))
+    if count < 1:
+        raise ValueError("OpenDDE 2 num_samples must be positive")
+    limit = predictor.get("max_msa_sequences")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("OpenDDE 2 max_msa_sequences must be a positive integer")
+    extra_args = list(map(str, predictor.get("extra_args", [])))
+    if any(re.match(r"^--seeds(?:=|$)|^-s(?!-)", option) for option in extra_args):
+        raise ValueError("OpenDDE 2 uses each job's modelSeeds; do not pass --seeds in extra_args")
+    names = [job.name for job in jobs]
+    if len(set(names)) != len(names) or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) for name in names):
+        raise ValueError("OpenDDE 2 requires unique, path-safe job names")
+    for job in jobs:
+        opendde2.write_input(job, inputs / f"{job.name}.json", msa, limit)
+    command = [str(predictor["binary"]), "pred", *extra_args,
+               "--input", str(inputs), "--out_dir", str(output), "--model_name", "opendde_v2",
+               "--use_msa", str(bool(use_msa)).lower(), "--sample", str(count),
+               "--need_atom_confidence", "true"]
+    completed = run_command(command, env=_common_env(predictor), log_path=log)
+    results = {}
+    for job in jobs:
+        directory = output / job.name / f"seed_{job.seed}" / "predictions"
+        produced = all(path.is_file() and path.stat().st_size for rank in range(count)
+                       for path in opendde2.sample_files(directory, job.name, rank))
+        results[job.name] = {
+            "returncode": 0 if produced else completed.returncode or -1,
+            "batch_returncode": completed.returncode,
+            "output": str(directory), "log": str(log),
+            "model_name": "opendde_v2", "num_samples": count,
+            **({} if produced else {"error": f"Incomplete OpenDDE 2 sample set; see {log}"}),
+        }
+    return results
+
+
+def run_opendde2(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    return _run_opendde2_batch([job], outdir, get(cfg, "predictors.opendde2", {}) or {})[job.name]
+
+
 def run_mol1(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     return _run_af3like(job, outdir, get(cfg, "predictors.mol1", {}) or {})
 
@@ -500,6 +550,7 @@ RUNNERS = {
     "boltz2": run_boltz2,
     "protenix2": run_protenix,
     "opendde": run_opendde,
+    "opendde2": run_opendde2,
     "mol1": run_mol1,
     "esmfold2": run_esmfold,
     "esmfold2_overlay": run_esmfold2_overlay,
@@ -527,12 +578,21 @@ def run_jobs(
             overlay_results = {
                 job.name: {"returncode": -1, "error": str(exc)} for job in jobs
             }
+    opendde2_results: dict[str, dict[str, Any]] = {}
+    if "opendde2" in predictors and jobs:
+        try:
+            opendde2_results = _run_opendde2_batch(
+                jobs, outroot / "_batches" / "opendde2", get(cfg, "predictors.opendde2", {}) or {}
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            opendde2_results = {job.name: {"returncode": -1, "error": str(exc)} for job in jobs}
+    batches = {"esmfold2_overlay": overlay_results, "opendde2": opendde2_results}
     for job in jobs:
         for predictor_name in predictors:
             outdir = outroot / job.name / predictor_name
             outdir.mkdir(parents=True, exist_ok=True)
-            if predictor_name == "esmfold2_overlay":
-                payload = overlay_results[job.name]
+            if predictor_name in batches:
+                payload = batches[predictor_name][job.name]
                 payload.update(job=job.name, predictor=predictor_name, outdir=str(outdir))
                 (outdir / "status.json").write_text(json.dumps(payload, indent=2))
                 results.append(payload)

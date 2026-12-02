@@ -131,6 +131,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if not ok:
             problems.append(f"{label}: {candidate}")
 
+    if getattr(args, "predictor", None) == "opendde2":
+        backend = get(cfg, "predictors.opendde2", {}) or {}
+        binary = backend.get("binary")
+        check("opendde2.binary", binary, kind="exec")
+        if not problems:
+            result = run_command([str(binary), "pred", "--help"], env=predict._common_env(backend))
+            if result.returncode != 0 or "opendde_v2" not in result.stdout:
+                print("[FAIL] OpenDDE CLI does not expose opendde_v2")
+                return 1
+            print("[OK] OpenDDE CLI exposes opendde_v2")
+        return int(bool(problems))
+
     overlay = get(cfg, "predictors.esmfold2_overlay", {}) or {}
     overlay_only = getattr(args, "predictor", None) == "esmfold2_overlay"
     if overlay.get("enabled"):
@@ -177,7 +189,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if "/path/to/" in mpnn_command:
         print("[WARN] design.mpnn.command still contains a placeholder path")
 
-    for name in ("af3", "boltz2", "protenix2", "opendde", "mol1", "esmfold2"):
+    for name in ("af3", "boltz2", "protenix2", "opendde", "opendde2", "mol1", "esmfold2"):
         predictor = get(cfg, f"predictors.{name}", {}) or {}
         if predictor.get("python"):
             check(f"{name}.python", predictor["python"], kind="exec")
@@ -272,7 +284,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         Path(args.campaign), cfg, clean=not args.keep_intermediates
     )
     print(json.dumps(result, indent=2))
-    return 0
+    return int(result.get("complete") is False)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -294,7 +306,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     aggregate.score_campaign(root, cfg)
     archived = aggregate.finalize(root, cfg, clean=not args.keep_intermediates)
     print(json.dumps(archived, indent=2))
-    return 0
+    return int(archived.get("complete") is False)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     new.set_defaults(func=cmd_new)
 
     doctor = sub.add_parser("doctor", help="check all configured backends")
-    doctor.add_argument("--predictor", choices=["esmfold2_overlay"],
+    doctor.add_argument("--predictor", choices=["esmfold2_overlay", "opendde2"],
                         help="check only this optional backend")
     doctor.set_defaults(func=cmd_doctor)
 

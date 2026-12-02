@@ -1,0 +1,8 @@
+predictors:
+  opendde2:
+    binary: opendde
+    use_msa: true
+    num_samples: 5
+    extra_args: [--device, cuda, --dtype, bf16]
+    env:
+      OPENDDE_ROOT_DIR: ~/.cache/opendde

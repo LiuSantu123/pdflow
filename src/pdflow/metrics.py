@@ -11,7 +11,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from . import structures
+from . import ipsae, opendde2, structures
 from .config import get, tool_env
 from .structures import AtomArray
 
@@ -29,6 +29,7 @@ class ModelArtifact:
     plddt_files: list[Path] = field(default_factory=list)
     rank: int = 0
     summary: dict[str, Any] = field(default_factory=dict)
+    full_confidence: Path | None = None
 
     @property
     def stem(self) -> str:
@@ -46,6 +47,12 @@ def discover_models(
     predictor: str, outdir: Path, *, design: str | None = None,
     batch_summary: dict[str, dict[str, Any]] | None = None,
 ) -> list[ModelArtifact]:
+    if predictor == "opendde2":
+        return [
+            ModelArtifact(predictor, structure, confidence_jsons=[confidence], rank=rank,
+                          summary=json.loads(summary.read_text()), full_confidence=confidence)
+            for rank, structure, summary, confidence in opendde2.discover(outdir)
+        ]
     if predictor == "esmfold2_overlay":
         if design is not None:
             structure = outdir / "structures" / f"{design}_model.cif"
@@ -62,7 +69,6 @@ def discover_models(
             if not npzs:
                 continue
             row = (batch_summary or {}).get(name, {})
-            summary = {key: row[key] for key in ("ptm", "iptm") if key in row}
             artifacts.append(
                 ModelArtifact(
                     predictor=predictor,
@@ -70,7 +76,8 @@ def discover_models(
                     pae_files=npzs,
                     plddt_files=npzs,
                     rank=index,
-                    summary=summary,
+                    summary=row,
+                    full_confidence=confidence,
                 )
             )
         return artifacts
@@ -118,6 +125,11 @@ def discover_models(
             npz = [path for path in all_npz if path.parent == structure.parent]
         pae_files = [path for path in npz if "pae" in path.stem.lower()]
         plddt_files = [path for path in npz if "plddt" in path.stem.lower()]
+        prefix = structure.with_name(stem.removesuffix("_model"))
+        summary = prefix.with_name(f"{prefix.name}_summary_confidences.json")
+        confidence = prefix.with_name(f"{prefix.name}_confidences.json")
+        if predictor == "af3" and confidence.is_file():
+            candidates = [confidence, *(path for path in candidates if path != confidence)]
         artifacts.append(
             ModelArtifact(
                 predictor=predictor,
@@ -126,6 +138,8 @@ def discover_models(
                 pae_files=pae_files,
                 plddt_files=plddt_files,
                 rank=_numeric_suffix(structure),
+                summary=json.loads(summary.read_text()) if predictor == "af3" and summary.is_file() else {},
+                full_confidence=confidence if predictor == "af3" and confidence.is_file() else None,
             )
         )
     artifacts.sort(key=lambda item: (item.rank, str(item.structure)))
@@ -180,11 +194,13 @@ def _as_matrix(value: Any) -> np.ndarray | None:
 def _find_matrix(
     docs: list[Any], key_hint: str = "pae", allow_fallback: bool = False
 ) -> np.ndarray | None:
+    # An AF3 chain_pair_pae_min matrix is a summary, not a token PAE matrix.
+    keys = {"pae", "pae_matrix", "predicted_aligned_error", "token_pair_pae"} if key_hint == "pae" else {key_hint}
     best: np.ndarray | None = None
     for doc in docs:
         for node in _iter_dicts(doc):
             for key, value in node.items():
-                if key_hint in key.lower():
+                if key.lower() in keys:
                     matrix = _as_matrix(value)
                     if matrix is not None:
                         return matrix
@@ -316,6 +332,68 @@ def _chain_pair_matrix(docs: list[Any], chains: list[str]) -> np.ndarray | None:
     return None
 
 
+def _overlay_chain_arrays(
+    artifact: ModelArtifact, array: AtomArray, chains: list[str], size: int
+) -> tuple[tuple[list[str], list[int]] | None, np.ndarray | None]:
+    """Use the launcher's explicitly indexed axes, not mmCIF row ordering."""
+    if artifact.predictor != "esmfold2_overlay" or artifact.full_confidence is None:
+        return None, None
+    with np.load(artifact.full_confidence, allow_pickle=False) as data:
+        token_ids = data["token_chain_ids"].astype(str).tolist() if "token_chain_ids" in data else []
+        pair_matrix = np.asarray(data["pair_chains_iptm"], dtype=float) if "pair_chains_iptm" in data else None
+    tokens = None
+    if len(token_ids) == size and set(token_ids) == set(chains):
+        residues = {c: [r[0] for r in structures.chain_residues(array, c)] for c in chains}
+        if all(len(residues[c]) == token_ids.count(c) for c in chains):
+            iters = {c: iter(ids) for c, ids in residues.items()}
+            tokens = token_ids, [next(iters[c]) for c in token_ids]
+    order = artifact.summary.get("chain_order", [])
+    if (pair_matrix is not None and pair_matrix.shape == (len(chains), len(chains))
+        and len(order) == len(chains) and set(order) == set(chains)):
+        indices = [order.index(c) for c in chains]
+        return tokens, pair_matrix[np.ix_(indices, indices)]
+    return tokens, None
+
+
+def _standard_ipsae(
+    artifact: ModelArtifact, array: AtomArray, docs: list[Any], cutoffs: tuple[float, ...],
+    opendde_tokens: tuple[list[str], list[int]] | None = None,
+) -> dict[float, dict[tuple[str, str], dict[str, Any]]]:
+    """Match confidence axes explicitly; never infer them from a square matrix alone."""
+    if artifact.predictor == "af3":
+        confidence = next((doc for doc in docs if isinstance(doc, dict) and
+                           "pae" in doc and "token_chain_ids" in doc and "token_res_ids" in doc), None)
+        if confidence is None:
+            raise ValueError("AF3 full PAE token metadata is missing")
+        pae = np.asarray(confidence["pae"], dtype=np.float64)
+        token_chains = confidence["token_chain_ids"]
+        token_res_ids = confidence["token_res_ids"]
+        atomized = True
+    elif artifact.predictor == "opendde2":
+        if opendde_tokens is None:
+            raise ValueError("OpenDDE 2 full PAE token metadata is missing or invalid")
+        pae = np.asarray(docs[0]["token_pair_pae"], dtype=np.float64)
+        token_chains, token_res_ids = opendde_tokens
+        atomized = True
+    elif artifact.predictor == "esmfold2_overlay" and artifact.full_confidence is not None:
+        with np.load(artifact.full_confidence, allow_pickle=False) as data:
+            if not {"pae", "token_chain_ids", "residue_index"} <= set(data.files):
+                raise ValueError("ESMFold2 full PAE token metadata is missing")
+            pae = np.asarray(data["pae"], dtype=np.float64)
+            token_chains = data["token_chain_ids"].astype(str).tolist()
+            token_res_ids = (data["residue_index"] + 1).tolist()
+        atomized = False
+    else:
+        raise ValueError("ipSAE has no verified PAE token adapter for this backend")
+    if (pae.ndim != 2 or not isinstance(token_chains, list) or not isinstance(token_res_ids, list) or
+        not (len(token_chains) == len(token_res_ids) == pae.shape[0]) or
+        any(not isinstance(c, str) for c in token_chains) or
+        any(not isinstance(i, int) or isinstance(i, bool) for i in token_res_ids)):
+        raise ValueError("PAE does not match chain and residue indices")
+    groups, nucleic = ipsae.polymer_token_groups(array, token_chains, token_res_ids, atomized=atomized)
+    return ipsae.score_pairs_by_cutoff(pae, groups, cutoffs, nucleic_acid_chains=nucleic)
+
+
 def _parse_usalign_output(text: str) -> dict[str, float]:
     metrics: dict[str, float] = {}
     for line in text.splitlines():
@@ -412,10 +490,15 @@ def _interface_metrics(
     if not pairs:
         return result
 
-    complex_sasa = structures.total_sasa(array)
-    a_sasa = structures.total_sasa(structures.extract_chain(array, chain_a))
-    b_sasa = structures.total_sasa(structures.extract_chain(array, chain_b))
-    result["delta_sasa"] = float(a_sasa + b_sasa - complex_sasa)
+    try:
+        complex_sasa = structures.total_sasa(array)
+        a_sasa = structures.total_sasa(structures.extract_chain(array, chain_a))
+        b_sasa = structures.total_sasa(structures.extract_chain(array, chain_b))
+    except ValueError:
+        # Ligand-only chains can have no atoms accepted by the SASA backend.
+        pass
+    else:
+        result["delta_sasa"] = float(a_sasa + b_sasa - complex_sasa)
 
     pair_distances = np.asarray([pair[2] for pair in pairs], dtype=float)
     lookup = _token_index_lookup(tokens)
@@ -550,7 +633,14 @@ def score_model(
     backbone: Path | None,
     align_chain_pairs: list[tuple[str, str]],
     motif: list[dict] | None = None,
+    binder_chain: str | None = None,
+    ipsae_pae_cutoff: float = ipsae.DEFAULT_PAE_CUTOFF,
+    rank_by: str = "composite",
+    target_chains: frozenset[str] = frozenset(),
+    ipsae_report_cutoffs: tuple[float, ...] = ipsae.DEFAULT_REPORT_CUTOFFS,
 ) -> dict[str, Any]:
+    ipsae_pae_cutoff = ipsae.validate_cutoff(ipsae_pae_cutoff)
+    cutoffs = ipsae.report_cutoffs(ipsae_pae_cutoff, ipsae_report_cutoffs)
     nonfinite = structures.count_nonfinite_atoms(artifact.structure)
     if nonfinite:
         return {
@@ -589,11 +679,28 @@ def score_model(
     if scalar_plddt is not None:
         scalar_plddt = float(scalar_plddt * 100.0 if scalar_plddt <= 1.5 else scalar_plddt)
 
-    tokens = _tokens_from_json(docs)
+    chains = structures.chain_ids(array)
+    opendde_tokens = None
+    chain_indices = list(range(len(chains)))
+    if artifact.predictor == "opendde2" and docs:
+        try:
+            opendde_tokens = opendde2.token_axes(docs[0], array)
+            asym_chains = dict(zip(docs[0]["token_asym_id"], opendde_tokens[0]))
+            order = [asym_chains[asym] for asym in sorted(asym_chains)]
+            chain_indices = [order.index(chain) for chain in chains]
+        except (KeyError, TypeError, ValueError):
+            opendde_tokens = None
+    tokens, pair_matrix = _overlay_chain_arrays(artifact, array, chains, pae.shape[0] if pae is not None else 0)
+    if opendde_tokens is not None:
+        tokens = opendde_tokens
+    if tokens is None:
+        tokens = _tokens_from_json(docs)
     if tokens is None and pae is not None:
         tokens = _tokens_from_structure(array, pae.shape[0])
-
-    chains = structures.chain_ids(array)
+    if pair_matrix is None:
+        pair_matrix = _chain_pair_matrix(docs, chains)
+        if pair_matrix is not None and pair_matrix.shape == (len(chains), len(chains)):
+            pair_matrix = pair_matrix[np.ix_(chain_indices, chain_indices)]
     groups = _chain_groups(tokens) if tokens else {}
     mean_pae = _mean(pae) if pae is not None else float("nan")
     mean_plddt = _mean(plddt) if plddt is not None else (
@@ -602,7 +709,6 @@ def score_model(
     ptm = _find_scalar(docs, {"ptm"})
     iptm = _find_scalar(docs, {"iptm"})
     if iptm is None:
-        pair_matrix = _chain_pair_matrix(docs, chains)
         if pair_matrix is not None and pair_matrix.shape[0] > 1:
             off_diagonal = pair_matrix[~np.eye(pair_matrix.shape[0], dtype=bool)]
             iptm = _mean(off_diagonal)
@@ -614,8 +720,9 @@ def score_model(
     chain_plddt = _find_vector(docs, {"chain_plddt"}) if docs else None
     for index, chain in enumerate(chains):
         entry: dict[str, float] = {}
-        if chain_ptm is not None and index < len(chain_ptm):
-            entry["ptm"] = float(chain_ptm[index])
+        chain_index = chain_indices[index]
+        if chain_ptm is not None and chain_index < len(chain_ptm):
+            entry["ptm"] = float(chain_ptm[chain_index])
         if plddt is not None:
             if plddt.size == array.array_length():
                 mask = array.chain_id == chain
@@ -624,8 +731,8 @@ def score_model(
                 entry["plddt"] = _mean(plddt[groups[chain]])
             elif plddt.size > index:
                 entry["plddt"] = float(plddt[index])
-        elif chain_plddt is not None and index < len(chain_plddt):
-            entry["plddt"] = float(chain_plddt[index])
+        elif chain_plddt is not None and chain_index < len(chain_plddt):
+            entry["plddt"] = float(chain_plddt[chain_index])
         elif scalar_plddt is not None:
             entry["plddt"] = scalar_plddt
         if pae is not None and chain in groups:
@@ -633,8 +740,7 @@ def score_model(
             entry["mean_pae"] = _mean(pae[np.ix_(indices, indices)])
         per_chain[chain] = entry
 
-    chain_pairs: dict[str, dict[str, float]] = {}
-    pair_matrix = _chain_pair_matrix(docs, chains)
+    chain_pairs: dict[str, dict[str, Any]] = {}
     contact_cutoff = float(get(cfg, "metrics.contact_cutoff", 5.0))
     pae_cutoff = float(get(cfg, "metrics.pae_interface_cutoff", 10.0))
     for i, chain_a in enumerate(chains):
@@ -648,6 +754,21 @@ def score_model(
                 entry["iptm"] = float(pair_matrix[i, j])
                 entry["iptm_reverse"] = float(pair_matrix[j, i])
             chain_pairs[_pair_key(chain_a, chain_b)] = entry
+
+    pairs_by_cutoff = {}
+    ipsae_error = ""
+    try:
+        pairs_by_cutoff = _standard_ipsae(artifact, array, docs, cutoffs, opendde_tokens)
+        ipsae_status = "ok" if pairs_by_cutoff[ipsae_pae_cutoff] else "not_applicable"
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        ipsae_status = "unavailable"
+        ipsae_error = str(exc)
+    for cutoff, pairs in pairs_by_cutoff.items():
+        for (chain_a, chain_b), values in pairs.items():
+            entry = chain_pairs.setdefault(_pair_key(chain_a, chain_b), {})
+            entry.setdefault("ipsae_by_cutoff", {})[ipsae.cutoff_key(cutoff)] = values
+            if cutoff == ipsae_pae_cutoff:
+                entry.update(values)
 
     usalign_result: dict[str, Any] = {}
     if backbone is not None and Path(backbone).is_file():
@@ -664,22 +785,55 @@ def score_model(
         if motif:
             usalign_result["motif"] = _motif_rmsd(array, backbone, motif)
 
-    # Best-effort docking-style interface score: ipTM and interface PAE.
-    score = _ranking_score(iptm, ptm, mean_plddt, mean_pae, cfg)
+    binder_iptms = [value for pair, entry in chain_pairs.items() if binder_chain in pair.split("|")
+                    for key in ("iptm", "iptm_reverse") if (value := entry.get(key)) is not None
+                    and math.isfinite(value)]
+    binder_iptm = max(binder_iptms, default=None)
+    # Each value is already max(A→B, B→A). For multiple target copies, take the
+    # best binder interface, never a target–target interface.
+    binder_ipsae_by_cutoff = {
+        ipsae.cutoff_key(cutoff): max(
+            (values["ipsae"] for pair, values in pairs_by_cutoff.get(cutoff, {}).items()
+             if binder_chain in pair and
+             (not target_chains or any(c != binder_chain and c in target_chains for c in pair))),
+            default=None,
+        ) for cutoff in cutoffs
+    }
+    binder_ipsae = binder_ipsae_by_cutoff[ipsae.cutoff_key(ipsae_pae_cutoff)]
+    composite = _ranking_score(binder_iptm if binder_chain else iptm, ptm, mean_plddt, mean_pae, cfg)
+    ranking_fields = {"ranking_score": composite, "composite_score": composite}
+    if artifact.predictor == "opendde2" and ipsae_status == "unavailable":
+        ranking_fields.update(ranking_score=-1.0, error=ipsae_error)
+    elif rank_by == "ipsae":
+        if binder_ipsae is None:
+            ranking_fields.update(ranking_score=-1.0, error=ipsae_error or "no scored target–binder ipSAE pair")
+        else:
+            ranking_fields["ranking_score"] = binder_ipsae
 
     return {
         "predictor": artifact.predictor,
         "model_rank": artifact.rank,
         "structure": str(artifact.structure),
+        "confidence": str(artifact.full_confidence) if artifact.full_confidence else None,
+        "backend_summary": artifact.summary,
         "ptm": ptm,
         "iptm": iptm,
+        "iptm_best_target_binder": binder_iptm,
+        "ipsae_best_target_binder": binder_ipsae,
+        "ipsae_best_target_binder_by_cutoff": binder_ipsae_by_cutoff,
+        "ipsae_pae_cutoff": ipsae_pae_cutoff,
+        "ipsae_report_cutoffs": list(cutoffs),
+        "ipsae_method": ipsae.METHOD,
+        "ipsae_status": ipsae_status,
+        "ipsae_error": ipsae_error,
+        "rank_by": rank_by,
         "mean_pae": mean_pae,
         "mean_plddt": mean_plddt,
         "per_chain": per_chain,
         "chain_pairs": chain_pairs,
         "usalign": usalign_result,
-        "physchem": physchem(structures.chain_sequence(array, chains[0])) if chains else {},
-        "ranking_score": score,
+        "physchem": physchem(structures.chain_sequence(array, binder_chain or chains[0])) if chains else {},
+        **ranking_fields,
     }
 
 

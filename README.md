@@ -2,9 +2,12 @@
 
 Reproducible protein-design workflow: **backbone -> sequence -> predicted structure -> metrics -> archive**.
 
-`pdflow` wraps RFdiffusion4 and six structure predictors through their own conda
+`pdflow` wraps RFdiffusion4 and structure predictors through isolated
 environments. It never imports predictor packages, so a broken or conflicting
 environment cannot break the rest of the pipeline.
+
+[OpenDDE 2 setup and batch prediction](docs/OPENDDE2.md) are available through the
+separate `opendde2` backend; the existing `opendde` backend is unchanged.
 
 ```
 design / ingest        sequence design        prediction                 scoring                 archive
