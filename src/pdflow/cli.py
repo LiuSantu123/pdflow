@@ -278,6 +278,20 @@ def cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_results(args: argparse.Namespace) -> int:
+    from . import result_archive
+
+    try:
+        if args.command == "archive-results":
+            report = result_archive.archive(args.manifest, args.output)
+        else:
+            report = result_archive.verify(args.directory)
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_finalize(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     result = aggregate.finalize(
@@ -375,6 +389,15 @@ def build_parser() -> argparse.ArgumentParser:
     score = sub.add_parser("score", help="compute confidence/interface/usalign/tmol metrics")
     score.add_argument("--campaign", required=True)
     score.set_defaults(func=cmd_score)
+
+    archive = sub.add_parser("archive-results", help="merge completed flat results offline")
+    archive.add_argument("--manifest", required=True, type=Path)
+    archive.add_argument("--output", required=True, type=Path)
+    archive.set_defaults(func=cmd_results)
+
+    verify = sub.add_parser("verify-results", help="check an offline result archive")
+    verify.add_argument("directory", type=Path)
+    verify.set_defaults(func=cmd_results)
 
     finalize = sub.add_parser("finalize", help="keep best structure + full_data.json + CSV")
     finalize.add_argument("--campaign", required=True)

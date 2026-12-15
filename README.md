@@ -31,6 +31,10 @@ The archive keeps only the best predicted structure per design and one
 `full_data.json` with every model's metrics. Sequences and final backbones are
 kept; all predictor intermediates can be deleted by `finalize`.
 
+For completed flat exports, [archive and verify results offline](docs/OFFLINE_RESULTS.md)
+with `pdflow archive-results`. This keeps a separate structure and confidence
+file for each source and design.
+
 ## Install
 
 ```bash
