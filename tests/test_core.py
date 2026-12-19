@@ -9,7 +9,7 @@ import pytest
 import yaml
 from biotite.structure import AtomArray
 
-from pdflow import metrics, predict, setup, structures
+from pdflow import aggregate, metrics, predict, setup, structures
 from pdflow.cli import main
 from pdflow.naming import format_header, parse_header, read_fasta, write_fasta
 from pdflow.predict import build_job, write_af3_json, write_af3like_json, write_boltz_yaml
@@ -45,7 +45,7 @@ def test_header_roundtrip(tmp_path: Path) -> None:
 
 def test_build_job_replaces_trimmed_target(tmp_path: Path) -> None:
     _write_two_chain_pdb(tmp_path / "full.cif")
-    (tmp_path / "target.a3m").write_text(">query\nSER THR\n")
+    (tmp_path / "target.a3m").write_text(">query\nST\n")
     sequence_path = tmp_path / "seq.fasta"
     write_fasta(
         sequence_path,
@@ -73,7 +73,8 @@ def test_build_job_replaces_trimmed_target(tmp_path: Path) -> None:
 
 def test_input_writers(tmp_path: Path) -> None:
     _write_two_chain_pdb(tmp_path / "full.cif")
-    (tmp_path / "target.a3m").write_text(">query\nSER THR\n")
+    (tmp_path / "target.a3m").write_text(">query\nST\n>hit\nSaS\n")
+    (tmp_path / "template.cif").write_text("data_test\n")
     sequence_path = tmp_path / "seq.fasta"
     write_fasta(
         sequence_path,
@@ -87,6 +88,7 @@ def test_input_writers(tmp_path: Path) -> None:
             "T1": {
                 "full": "full.cif",
                 "msa": "target.a3m",
+                "templates": [{"mmcifPath": "template.cif", "queryIndices": [0], "templateIndices": [1]}],
                 "design_chain": "B",
                 "predict_chain": "B",
             }
@@ -95,9 +97,10 @@ def test_input_writers(tmp_path: Path) -> None:
     job = build_job(sequence_path, campaign, tmp_path, tmp_path / "job")
 
     af3 = write_af3_json(job, tmp_path / "af3.json")
-    text = af3.read_text()
-    assert '"templates": []' in text
-    assert "target.a3m" in text
+    binder, target = [entry["protein"] for entry in json.loads(af3.read_text())["sequences"]]
+    assert binder["templates"] == []
+    assert target["unpairedMsa"] == (tmp_path / "target.a3m").read_text()
+    assert target["templates"] == [{"mmcif": "data_test\n", "queryIndices": [0], "templateIndices": [1]}]
 
     boltz = write_boltz_yaml(job, tmp_path / "boltz.yaml", tmp_path / "boltz_msa")
     boltz_text = boltz.read_text()
@@ -108,6 +111,59 @@ def test_input_writers(tmp_path: Path) -> None:
     protenix_text = protenix.read_text()
     assert "precomputed_msa_dir" in protenix_text
     assert (tmp_path / "msa" / "B" / "non_pairing.a3m").is_file()
+
+
+def test_af3_rejects_mismatched_msa(tmp_path: Path) -> None:
+    msa = tmp_path / "target.a3m"
+    msa.write_text(">query\nAS\n")
+    job = predict.Job("demo", [predict.Chain("A", sequence="ST", msa=str(msa))])
+    with pytest.raises(ValueError, match="query must match chain A"):
+        write_af3_json(job, tmp_path / "af3.json")
+
+
+def test_cyclic_bond_is_preserved_in_af3_and_opendde2_inputs(tmp_path: Path) -> None:
+    fasta = tmp_path / "cyclic.fasta"
+    write_fasta(fasta, [(">cyclic chain=B cyclic=B:16:C:1:N", "TGEPVLIDGRWYRRSV")])
+    job = build_job(fasta, {}, tmp_path, tmp_path)
+    af3_path = write_af3_json(job, tmp_path / "af3.json")
+    af3 = json.loads(af3_path.read_text())
+    assert af3["bondedAtomPairs"] == [[
+        {"chain_id": "B", "res_id": 16, "atom_name": "C"},
+        {"chain_id": "B", "res_id": 1, "atom_name": "N"},
+    ]]
+
+    from pdflow.opendde2 import write_input
+
+    opendde_path = tmp_path / "opendde.json"
+    write_input(job, opendde_path, None)
+    opendde = json.loads(opendde_path.read_text())[0]
+    assert opendde["covalent_bonds"] == [{
+        "entity1": "1", "position1": "16", "atom1": "C",
+        "entity2": "1", "position2": "1", "atom2": "N",
+    }]
+
+
+def test_af3_runs_once_for_input_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [predict.Job(name, [predict.Chain("A", sequence="ST")]) for name in ("one", "two")]
+    cfg = {"predictors": {"af3": {"python": "python", "script": "af3.py", "model_dir": "weights"}}}
+    calls = []
+
+    def fake_launcher(command, *, env, log_path):
+        calls.append(command)
+        inputs = Path(command[command.index("--input_dir") + 1])
+        output = Path(command[command.index("--output_dir") + 1])
+        assert {path.stem for path in inputs.glob("*.json")} == {"one", "two"}
+        result_dir = output / "one"
+        result_dir.mkdir(parents=True)
+        for suffix in ("model.cif", "confidences.json", "summary_confidences.json"):
+            (result_dir / f"one_{suffix}").touch()
+        return CompletedProcess(command, 1)
+
+    monkeypatch.setattr(predict, "run_command", fake_launcher)
+    first, second = predict.run_jobs(cfg, jobs, ["af3"], tmp_path / "predictions")
+    assert len(calls) == 1
+    assert first["returncode"] == 0 and Path(first["output"]).name == "one"
+    assert second["returncode"] == 1 and "Missing completed AF3 output" in second["error"]
 
 
 def test_nucleic_acid_target(tmp_path: Path) -> None:
@@ -195,6 +251,78 @@ def test_esmfold2_overlay_is_disabled_by_default(tmp_path: Path) -> None:
     result = predict.run_esmfold2_overlay(job, tmp_path, {})
     assert result["returncode"] == 0
     assert "disabled" in result["skipped"]
+
+
+def test_esmfold2_groups_identical_target_chains_without_copying_binder_msa(tmp_path: Path) -> None:
+    msa = tmp_path / "target.a3m"
+    msa.write_text(">query\nST\n>hit\nSaS\n")
+    job = predict.Job("demo", [
+        predict.Chain("A", sequence="ST", msa=str(msa), templates=[{"mmcif": "test"}]),
+        predict.Chain("B", sequence="ST", msa=str(msa)),
+        predict.Chain("C", sequence="ST"),
+    ])
+    predict._write_esmfold2_input(job, tmp_path)
+    first, second = json.loads((tmp_path / "demo.json").read_text())["proteins"]
+    assert first["chains"] == ["A", "B"]
+    assert (tmp_path / first["msa"]).read_bytes() == msa.read_bytes()
+    assert "templates" not in first
+    assert second == {"sequence": "ST", "chains": ["C"]}
+    job.chains.append(predict.Chain("B", sequence="AG"))
+    with pytest.raises(ValueError, match="unique chain IDs"):
+        predict._write_esmfold2_input(job, tmp_path)
+
+
+def test_esmfold2_reads_chain_pair_matrix_with_reported_order(tmp_path: Path) -> None:
+    reference = tmp_path / "structure.pdb"
+    _write_two_chain_pdb(reference)
+    confidence = tmp_path / "confidence.npz"
+    np.savez(confidence, pae=np.full((4, 4), 1.0), plddt=np.full(4, 80.0),
+             token_chain_ids=np.array(["B", "B", "A", "A"]),
+             pair_chains_iptm=np.array([[0.9, 0.3], [0.4, 0.8]]))
+    artifact = metrics.ModelArtifact("esmfold2_overlay", reference, pae_files=[confidence],
+        plddt_files=[confidence], summary={"chain_order": ["B", "A"], "iptm": 0.95}, full_confidence=confidence)
+    result = metrics.score_model(artifact, {}, None, [], binder_chain="B")
+    assert result["iptm"] == 0.95
+    assert result["chain_pairs"]["A|B"]["iptm"] == 0.4
+    assert result["chain_pairs"]["A|B"]["iptm_reverse"] == 0.3
+    assert result["iptm_best_target_binder"] == 0.4
+
+
+def test_flat_screen_requires_both_backends_and_keeps_selected_confidence(tmp_path: Path) -> None:
+    (tmp_path / "campaign.yaml").write_text(
+        "score:\n  predictors: [af3, esmfold2_overlay]\n  output_layout: flat\n"
+    )
+    write_fasta(tmp_path / "sequences" / "one.fasta", [(">one chain=A", "AG")])
+    raw = tmp_path / "predictions"
+
+    def write_score(name, rank, iptm, conf_format):
+        folder = raw / "one" / name
+        folder.mkdir(parents=True)
+        cif = folder / "model.cif"
+        _write_two_chain_pdb(cif)
+        confidence = folder / f"conf.{conf_format}"
+        confidence.write_bytes(b"test-confidence")
+        data = {"sequence_id": "one", "backbone_id": "", "designer": "", "method": "",
+                "predictor": name, "models": [{"model_rank": 0, "structure": str(cif),
+                    "confidence": str(confidence), "ranking_score": rank, "iptm_best_target_binder": iptm,
+                    "rank_by": "composite", "ipsae_pae_cutoff": 10., "ipsae_report_cutoffs": [10., 15., 20.],
+                    "ipsae_best_target_binder_by_cutoff": {"10": None, "15": None, "20": None}}]}
+        (folder / "scores.json").write_text(json.dumps(data))
+
+    write_score("af3", 0.2, 0.3, "json")
+    assert not aggregate.finalize(tmp_path, {})["complete"]
+    assert raw.is_dir()
+    assert not (tmp_path / "structures").exists()
+    write_score("esmfold2_overlay", 0.8, 0.7, "npz")
+    assert aggregate.finalize(tmp_path, {})["cleaned"]
+    assert not raw.exists()
+    assert not (tmp_path / "_archive").exists()
+    doc = json.loads((tmp_path / "summary.json").read_text())["designs"]["one"]
+    assert doc["consensus_min_target_binder_iptm"] == 0.3
+    assert set(doc["predictions"]) == {"af3", "esmfold2_overlay"}
+    assert doc["best"]["predictor"] == "esmfold2_overlay"
+    assert sorted(p.name for p in (tmp_path / "structures").iterdir()) == ["one_model.cif"]
+    assert sorted(p.name for p in (tmp_path / "confidences").iterdir()) == ["one_confidences.npz"]
 
 
 def test_esmfold2_overlay_batches_scores_and_retains_outputs(

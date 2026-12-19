@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -24,6 +25,7 @@ class Chain:
     smiles: str = ""
     msa: str = ""
     templates: list[dict[str, Any]] = field(default_factory=list)
+    covalent_bonds: list[list[dict[str, Any]]] = field(default_factory=list)
 
 
 @dataclass
@@ -59,11 +61,24 @@ def build_job(
     for header, sequence in records:
         metadata = parse_header(header)
         chain_id = metadata.get("chain", "A")
-        designed[chain_id] = Chain(id=chain_id, kind="protein", sequence=sequence)
+        bonds = []
+        for item in metadata.get("cyclic", "").split(";"):
+            if not item:
+                continue
+            parts = item.split(":")
+            if len(parts) != 5 or parts[0] != chain_id:
+                raise ValueError(f"invalid cyclic bond metadata in FASTA header: {header}")
+            _, first_res, first_atom, second_res, second_atom = parts
+            bonds.append([
+                {"chain_id": chain_id, "res_id": int(first_res), "atom_name": first_atom},
+                {"chain_id": chain_id, "res_id": int(second_res), "atom_name": second_atom},
+            ])
+        designed[chain_id] = Chain(
+            id=chain_id, kind="protein", sequence=sequence, covalent_bonds=bonds
+        )
 
     targets = _target_entries(campaign)
-    replaced: set[str] = set()
-    full_chains: list[Chain] = []
+    full_chains: dict[str, list[Chain]] = {}
     for target in targets:
         design_chain = str(target.get("design_chain", ""))
         predict_chain = str(target.get("predict_chain", design_chain))
@@ -72,10 +87,17 @@ def build_job(
             continue
         full_path = (campaign_dir / full_path).resolve()
         if not full_path.is_file():
-            continue
+            raise FileNotFoundError(f"target structure not found: {full_path}")
         full_array = structures.load_structure_file(full_path)
         sequence = structures.chain_sequence(full_array, predict_chain)
         sequence_kind = structures.chain_kind(full_array, predict_chain)
+        sequence_file = target.get("sequence_file")
+        if sequence_file:
+            sequence_path = (campaign_dir / sequence_file).resolve()
+            sequence_records = read_fasta(sequence_path)
+            if not sequence_records:
+                raise ValueError(f"target sequence file has no FASTA records: {sequence_path}")
+            sequence = sequence_records[0][1]
         if not sequence:
             chains = structures.chain_ids(full_array)
             if not chains:
@@ -88,26 +110,32 @@ def build_job(
         msa_path = ""
         if msa and kind == "protein":
             candidate = (campaign_dir / msa).resolve()
-            if candidate.is_file():
-                msa_path = str(candidate)
-        full_chains.append(
+            if not candidate.is_file():
+                raise FileNotFoundError(f"target MSA not found: {candidate}")
+            msa_path = str(candidate)
+        templates = []
+        for item in target.get("templates", []) or []:
+            template = dict(item)
+            if "mmcifPath" in template:
+                if "mmcif" in template:
+                    raise ValueError("AF3 template must specify either mmcif or mmcifPath")
+                template["mmcif"] = (campaign_dir / template.pop("mmcifPath")).read_text(
+                    encoding="utf-8"
+                )
+            templates.append(template)
+        full_chains.setdefault(design_chain, []).append(
             Chain(
                 id=predict_chain,
                 kind=kind,
                 sequence=sequence,
                 msa=msa_path,
-                templates=list(target.get("templates", []) or []),
+                templates=templates,
             )
         )
-        if design_chain:
-            replaced.add(design_chain)
-
     chains: list[Chain] = []
     for chain_id, chain in designed.items():
-        if chain_id in replaced:
-            continue
-        chains.append(chain)
-    chains.extend(full_chains)
+        chains.extend(full_chains.pop(chain_id, [chain]))
+    chains.extend(chain for group in full_chains.values() for chain in group)
 
     for ligand in campaign.get("ligands", []) or []:
         chains.append(
@@ -128,6 +156,22 @@ def build_job(
 # Input writers
 # --------------------------------------------------------------------------- #
 
+def _af3_unpaired_msa(chain: Chain) -> str:
+    if not chain.msa:
+        return ""
+    msa = Path(chain.msa).read_text(encoding="utf-8")
+    lines = (line.strip() for line in msa.splitlines() if line.strip())
+    header = next(lines, "")
+    query: list[str] = []
+    for line in lines:
+        if line.startswith(">"):
+            break
+        query.append(line)
+    if not header.startswith(">") or "".join(query) != chain.sequence:
+        raise ValueError(f"AF3 A3M query must match chain {chain.id}: {chain.msa}")
+    return msa
+
+
 def write_af3_json(job: Job, path: Path) -> Path:
     sequences: list[dict[str, Any]] = []
     for chain in job.chains:
@@ -135,7 +179,7 @@ def write_af3_json(job: Job, path: Path) -> Path:
             entry: dict[str, Any] = {
                 "id": chain.id,
                 "sequence": chain.sequence,
-                "unpairedMsa": chain.msa or "",
+                "unpairedMsa": _af3_unpaired_msa(chain),
                 "pairedMsa": "",
                 "templates": list(chain.templates),
             }
@@ -156,6 +200,9 @@ def write_af3_json(job: Job, path: Path) -> Path:
         "dialect": "alphafold3",
         "version": 1,
     }
+    bonds = [bond for chain in job.chains for bond in chain.covalent_bonds]
+    if bonds:
+        payload["bondedAtomPairs"] = bonds
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
 
@@ -252,14 +299,14 @@ def _common_env(
     )
 
 
-def run_af3(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
-    predictor = get(cfg, "predictors.af3", {}) or {}
-    input_path = write_af3_json(job, outdir / "input.json")
+def _af3_command(
+    predictor: dict[str, Any], input_flag: str, inputs: Path, output: Path
+) -> list[str]:
     command = [
         str(predictor["python"]),
         str(predictor["script"]),
-        "--json_path", str(input_path),
-        "--output_dir", str(outdir / "output"),
+        input_flag, str(inputs),
+        "--output_dir", str(output),
         "--model_dir", str(predictor["model_dir"]),
         "--run_data_pipeline=false",
         "--num_diffusion_samples", str(int(predictor.get("num_samples", 5))),
@@ -267,12 +314,56 @@ def run_af3(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     if predictor.get("db_dir"):
         command += ["--db_dir", str(predictor["db_dir"])]
     command += [str(item) for item in predictor.get("extra_args", [])]
+    return command
+
+
+def run_af3(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    predictor = get(cfg, "predictors.af3", {}) or {}
+    input_path = write_af3_json(job, outdir / "input.json")
+    command = _af3_command(predictor, "--json_path", input_path, outdir / "output")
     result = run_command(
         command,
         env=_common_env(predictor),
         log_path=outdir / "run.log",
     )
     return {"returncode": result.returncode, "command": command}
+
+
+def _run_af3_batch(
+    jobs: list[Job], outdir: Path, predictor: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    outdir = outdir.resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    batch = Path(tempfile.mkdtemp(prefix="batch-", dir=outdir))
+    inputs, output, log = batch / "inputs", batch / "output", batch / "run.log"
+    inputs.mkdir()
+    results: dict[str, dict[str, Any]] = {}
+    names: dict[str, str] = {}
+    for job in jobs:
+        # Match AF3's sanitised_name() when resolving the job's output directory.
+        name = re.sub(r"[^A-Za-z0-9_.-]", "", job.name.replace(" ", "_"))
+        if name in {"", ".", ".."} or name in names:
+            raise ValueError(f"invalid or duplicate AF3 output name: {job.name!r}")
+        names[name] = job.name
+        write_af3_json(job, inputs / f"{name}.json")
+    command = _af3_command(predictor, "--input_dir", inputs, output)
+    completed = run_command(command, env=_common_env(predictor), log_path=log)
+    for name, job_name in names.items():
+        directory = output / name
+        produced = all(
+            (directory / f"{name}_{suffix}").is_file()
+            for suffix in ("model.cif", "confidences.json", "summary_confidences.json")
+        )
+        payload: dict[str, Any] = {
+            "returncode": 0 if produced else completed.returncode or -1,
+            "batch_returncode": completed.returncode,
+            "output": str(directory),
+            "log": str(log),
+        }
+        if not produced:
+            payload["error"] = f"Missing completed AF3 output; see {log}"
+        results[job_name] = payload
+    return results
 
 
 def run_boltz2(job: Job, outdir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -445,24 +536,44 @@ def esmfold2_overlay_env(predictor: dict[str, Any]) -> dict[str, str]:
 
 
 def _write_esmfold2_input(job: Job, directory: Path) -> None:
-    chain = job.chains[0]
     if job.name in {"", ".", ".."} or Path(job.name).name != job.name:
         raise ValueError("ESMFold2 job name must be a file stem")
-    if not re.fullmatch(r"[A-Z]+", chain.id):
-        raise ValueError("ESMFold2 requires an uppercase alphabetic chain ID")
-    if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", chain.sequence):
-        raise ValueError("ESMFold2 requires an ungapped amino acid sequence")
-    record: dict[str, Any] = {"sequence": chain.sequence, "chains": [chain.id]}
-    if chain.msa:
-        records = read_fasta(Path(chain.msa))
-        if not records or records[0][1] != chain.sequence:
-            raise ValueError("ESMFold2 A3M query must match the input sequence")
-        if len(records) > 1:
-            msa_name = f"{job.name}.a3m"
-            shutil.copyfile(chain.msa, directory / msa_name)
-            record["msa"] = msa_name
+    if not job.chains or any(chain.kind != "protein" for chain in job.chains):
+        raise ValueError("ESMFold2 overlay accepts protein-only inputs")
+    if len(set(chain.id for chain in job.chains)) != len(job.chains):
+        raise ValueError("ESMFold2 requires unique chain IDs")
+    by_protein: dict[tuple[str, Path | None], dict[str, Any]] = {}
+    for chain in job.chains:
+        if not re.fullmatch(r"[A-Z]+", chain.id):
+            raise ValueError("ESMFold2 requires an uppercase alphabetic chain ID")
+        if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", chain.sequence):
+            raise ValueError("ESMFold2 requires an ungapped amino acid sequence")
+        source = Path(chain.msa).resolve() if chain.msa else None
+        key = (chain.sequence, source)
+        if key not in by_protein:
+            record: dict[str, Any] = {"sequence": chain.sequence, "chains": []}
+            if source is not None:
+                a3m = source.read_bytes()
+                lines = (line.strip() for line in a3m.splitlines() if line.strip())
+                header = next(lines, b"")
+                query: list[bytes] = []
+                for line in lines:
+                    if line.startswith(b">"):
+                        break
+                    query.append(line)
+                else:
+                    line = b""
+                if not header.startswith(b">") or b"".join(query) != chain.sequence.encode("ascii"):
+                    raise ValueError(f"ESMFold2 A3M query must match chain {chain.id}")
+                if line.startswith(b">"):
+                    msa_name = f"msa-{hashlib.sha256(a3m).hexdigest()}.a3m"
+                    if not (directory / msa_name).exists():
+                        (directory / msa_name).write_bytes(a3m)
+                    record["msa"] = msa_name
+            by_protein[key] = record
+        by_protein[key]["chains"].append(chain.id)
     (directory / f"{job.name}.json").write_text(
-        json.dumps({"proteins": [record]}), encoding="utf-8"
+        json.dumps({"proteins": list(by_protein.values())}), encoding="utf-8"
     )
 
 
@@ -474,10 +585,10 @@ def _run_esmfold2_batch(
     for job in jobs:
         if not predictor.get("enabled", False):
             results[job.name] = {"returncode": 0, "skipped": "esmfold2_overlay is disabled"}
-        elif len(job.chains) != 1 or job.chains[0].kind != "protein":
+        elif not job.chains or any(chain.kind != "protein" for chain in job.chains):
             results[job.name] = {
                 "returncode": 0,
-                "skipped": "ESMFold2 overlay supports one protein chain per job",
+                "skipped": "ESMFold2 overlay accepts protein-only inputs",
             }
         else:
             eligible.append(job)
@@ -514,9 +625,12 @@ def _run_esmfold2_batch(
                 submitted.append(job)
         if not submitted:
             return results
+        if len({job.seed for job in submitted}) != 1:
+            raise ValueError("ESMFold2 requires one shared seed per batch")
         command = [
             "bash", str(script), str(input_dir), str(output),
             "--mode", str(predictor.get("mode", "blackwell")),
+            "--seed", str(submitted[0].seed),
             *map(str, predictor.get("extra_args", [])),
         ]
         completed = run_command(command, env=env, log_path=log)
@@ -530,7 +644,7 @@ def _run_esmfold2_batch(
         row = rows.get(job.name, {})
         structure = output / "structures" / f"{job.name}_model.cif"
         confidence = output / "confidences" / f"{job.name}_confidences.npz"
-        payload: dict[str, Any] = {"output": str(output), "log": str(log)}
+        payload: dict[str, Any] = {"output": str(output), "log": str(log), "templates_used": False}
         if row.get("status") == "ok" and structure.is_file() and confidence.is_file():
             payload["returncode"] = 0
         else:
@@ -578,6 +692,14 @@ def run_jobs(
             overlay_results = {
                 job.name: {"returncode": -1, "error": str(exc)} for job in jobs
             }
+    af3_results: dict[str, dict[str, Any]] = {}
+    if "af3" in predictors and jobs:
+        try:
+            af3_results = _run_af3_batch(
+                jobs, outroot / "_af3_batches", get(cfg, "predictors.af3", {}) or {}
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            af3_results = {job.name: {"returncode": -1, "error": str(exc)} for job in jobs}
     opendde2_results: dict[str, dict[str, Any]] = {}
     if "opendde2" in predictors and jobs:
         try:
@@ -586,7 +708,7 @@ def run_jobs(
             )
         except (OSError, ValueError, KeyError) as exc:
             opendde2_results = {job.name: {"returncode": -1, "error": str(exc)} for job in jobs}
-    batches = {"esmfold2_overlay": overlay_results, "opendde2": opendde2_results}
+    batches = {"af3": af3_results, "esmfold2_overlay": overlay_results, "opendde2": opendde2_results}
     for job in jobs:
         for predictor_name in predictors:
             outdir = outroot / job.name / predictor_name

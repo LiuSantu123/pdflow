@@ -81,7 +81,7 @@ in place. The generated config contains:
 | OpenDDE | `opendde pred` | stock env + kit fast; query-only MSA fallback |
 | Mol-1 | `mol pred` | same JSON dialect; set `MOL_ROOT_DIR` |
 | ESMFold v1 | `run_esmfold.py` | single-chain only, no MSA; needs `--fp32` on this OpenFold build |
-| ESMFold2 | `esmfold2_overlay` via `scripts/esmfold2_50.sh` | batches single-chain protein inputs with the local ESMFold2 and ESMC-6B checkpoints |
+| ESMFold2 | `esmfold2_overlay` via `scripts/esmfold2_50.sh` | batches protein monomers and complexes with the local ESMFold2 and ESMC-6B checkpoints; no templates |
 | tmol | `tmol` env | score / minimize / relax |
 | US-align | standalone binary | used for global and per-chain RMSD/TM-score |
 
@@ -166,7 +166,11 @@ targets:
 `build_job` drops the designed target chain and inserts the full-length chain
 with `msa` attached. DNA/RNA targets are detected from residue names and written
 as `dna`/`rna` (`dnaSequence`/`rnaSequence`) for every backend. AF3 receives
-`unpairedMsa` + optional `templates`; Boltz-2 receives an `msa:` path;
+the A3M contents in `unpairedMsa` and requires its first sequence to match
+the prediction chain. AF3 runs one input directory per batch. To supply an AF3
+template, add a `templates` entry with `mmcifPath` (relative to the campaign,
+or absolute) or inline `mmcif`, and zero-based `queryIndices` and
+`templateIndices`. Boltz-2 receives an `msa:` path;
 Protenix/OpenDDE/Mol-1 receive `precomputed_msa_dir` with `non_pairing.a3m`. If
 no MSA is supplied:
 
@@ -212,6 +216,91 @@ loads the model once for all eligible inputs to `pdflow predict`. The existing
 `esmfold2` key still selects ESMFold v1 for compatibility with older campaigns.
 See [ESMFold2 setup](docs/AGENT_SETUP.md#esmfold2-overlay) for the launcher's
 configuration and commands.
+
+For a dual-predictor binder screen, use the same complete target and binder
+sequences for both backends. Add one `targets` entry per prediction chain. Two
+entries with the same `design_chain` can replace one design-time chain with
+two full-length target chains; use distinct `predict_chain` IDs and supply
+their A3M and (AF3 only) template mappings. The ESMFold2 launcher groups
+identical protein copies that share an A3M. Use `mode: blackwell` for the
+long-input overlay on supported RTX 50-series GPUs: it enables row tiling,
+ESMC CPU offload and fused triangle multiplication, but does not guarantee
+that every long complex fits in memory.
+
+```yaml
+score:
+  predictors: [af3, esmfold2_overlay]
+  binder_chain: C                # other chains in this protein complex are target
+  output_layout: flat
+  tmol: false
+```
+
+```bash
+pdflow --config backends.yaml run --campaign runs/screen --skip-design
+```
+
+For separate Slurm allocations, use `predict --predictors af3` and
+`predict --predictors esmfold2_overlay` on the same campaign, then run `score`
+and `finalize` once after both predictors finish. With `binder_chain`, the
+iPTM component of the per-model score uses the best directional target–binder
+pair, not the overall complex iPTM. The design-level `ranking.csv` uses the
+smaller of the two backends' best target–binder iPTMs as its primary rank.
+These are screening metrics, not experimental binding evidence. Flat mode
+writes both backends' metrics to `summary.json` and `designs.csv`, retains one
+representative structure and its raw confidences per design, and keeps
+intermediates if the requested screen is incomplete.
+
+### Standard ipSAE screening
+
+pdflow computes [DunbrackLab ipSAE v4](https://github.com/DunbrackLab/IPSAE/tree/6174cf9e71cb1bd660cc805856a18c4871a6dec3)
+from AF3 or ESMFold2 overlay full PAE. For each inter-chain PAE direction,
+it keeps entries strictly below the configured cutoff, computes a per-row
+`d0res` from the number of accepted partner residues, and takes the maximum
+of the per-row means of `1 / (1 + (PAE / d0res)^2)`. A pair's `ipsae` is the
+higher directional value. `ipsae_d0chn` and `ipsae_d0dom` use different
+normalization lengths and are reported separately. There is **no geometric
+contact filter** in this score. `ipsae_ref` remains a separate legacy metric.
+
+`chain_pairs` in `summary.json` and `chain_pair_ipsae_json` in `designs.csv`
+contain both directions, pair maxima, and each direction's `d0`/`n0` values.
+By default pdflow independently recomputes these at 10, 15 and 20 Å; the
+per-pair `ipsae_by_cutoff` object contains all three. `designs.csv` adds
+`ipsae_best_target_binder_at_<cutoff>A` columns, and in flat mode
+`ranking.csv` adds `consensus_min_target_binder_ipsae_at_<cutoff>A` columns.
+Unqualified ipSAE fields still refer to the primary cutoff only.
+AF3 uses explicit chain/residue token metadata; ligand tokens are excluded
+and atom-tokenized polymer residues use their representative atom.
+ESMFold2 uses its NPZ chain IDs and residue indices. Missing or unmappable
+PAE is reported as `ipsae_status: unavailable`, not as a zero score;
+zero with status `ok` means neither direction has any PAE below the cutoff
+for that pair. Other backends do not yet have validated standard-ipSAE adapters.
+
+To use ipSAE rather than the existing composite score for ranking:
+
+```yaml
+score:
+  predictors: [esmfold2_overlay]   # add af3 for a separate cross-check
+  binder_chain: C
+  rank_by: ipsae
+  ipsae_pae_cutoff: 10.0
+  ipsae_report_cutoffs: [10.0, 15.0, 20.0]
+  output_layout: flat
+  tmol: false
+```
+
+Each backend ranks by the best target–binder pair, excluding target–target
+pairs. When multiple backends are selected, `ranking.csv` ranks by their
+minimum per-backend binder ipSAE at the primary cutoff. Additional cutoffs
+are diagnostic; their columns describe the same selected models, not models
+re-ranked at each cutoff. The primary cutoff is always reported even if it is
+not in `ipsae_report_cutoffs`; set the list to `[]` to report only the primary.
+Re-run `pdflow score` before `finalize` after changing cutoffs, while raw
+predictions from all backends are still available. The multi-backend consensus
+is local, not the contest's single-model score. The [Yangtze Cup rules](https://aiprotein.sjtu.edu.cn/?lang=zh#competition-rules)
+disclose ESMFold2, one seed, one sample, target MSA only, no templates, and
+ipSAE ranking. They do not specify an ipSAE cutoff or how to aggregate target
+copies. The local 10 Å default follows the upstream AF3 example; it is not
+claimed to be an official competition parameter.
 
 ## Metrics
 

@@ -1,0 +1,57 @@
+{
+  "sha256": "2534e49d5b72257d6c10245b2df66f60bd1ad9d460977b8eb4deef0a020988be",
+  "sequence": "MEPLRLLILLFVTELSGAHNTTVFQGVAGQSLQVSCPYDSMKHWGRRKAWCRQLGEKGPCQRVVSTHNLWLLSFLRRWNGSTAITDDTLGGTLTITLRNLQPHDAGLYQCQSLHGSEADTLRKVLVEVLADPLDHRDAGDLWFPGESESFEDAHVEHSISRSLLEGEIPFPPTSILLLLACIFLIKILAASALWAAAWHGQKPGTHPPSELDCGHDPGYQLQTLPGLRDT",
+  "seed": [
+    "42"
+  ],
+  "paired": [
+    4297,
+    512
+  ],
+  "unpaired": [
+    5367,
+    512
+  ],
+  "hits": [
+    {
+      "pdb": "data_7jg2",
+      "regions": [
+        21,
+        135
+      ],
+      "matches": 28,
+      "aligned": 109,
+      "source": "fold_trem2_mono_template_hit_0_chains_a.cif"
+    },
+    {
+      "pdb": "data_7jg2",
+      "regions": [
+        19,
+        131
+      ],
+      "matches": 27,
+      "aligned": 105,
+      "source": "fold_trem2_mono_template_hit_1_chains_a.cif"
+    },
+    {
+      "pdb": "data_7jg2",
+      "regions": [
+        21,
+        115
+      ],
+      "matches": 18,
+      "aligned": 88,
+      "source": "fold_trem2_mono_template_hit_2_chains_a.cif"
+    },
+    {
+      "pdb": "data_7jg2",
+      "regions": [
+        9,
+        131
+      ],
+      "matches": 40,
+      "aligned": 116,
+      "source": "fold_trem2_mono_template_hit_3_chains_a.cif"
+    }
+  ]
+}

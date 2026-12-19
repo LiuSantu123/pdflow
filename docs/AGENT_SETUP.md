@@ -194,8 +194,10 @@ predictors:
       ESMFOLD2_ESMC: /path/to/ESMC-6B
 ```
 
-For a campaign with one single-chain protein per FASTA file under
-`sequences/`, include `esmfold2_overlay` in `score.predictors`.
+For a protein-only campaign (single- or multi-chain), include
+`esmfold2_overlay` in `score.predictors`. It uses target MSAs if supplied, but
+does not consume the AF3 templates. The `blackwell` path includes row tiling
+and ESMC CPU offload; do not switch to `stock` as a memory-saving fallback.
 
 ```bash
 pdflow doctor --predictor esmfold2_overlay
@@ -208,8 +210,11 @@ Each prediction call loads the model once. A supplied A3M must have the same
 query sequence; a query-only A3M is handled as a single-sequence input. Each
 batch writes its CIFs under `structures/`, raw PAE and pLDDT under
 `confidences/`, and `summary.json`, `ranking.csv`, and `index.json` at
-`predictions/_batches/esmfold2_overlay/batch-*/output/`. Finalization keeps this
-batch output. Per-design failures appear in the prediction status and scores.
+`predictions/_batches/esmfold2_overlay/batch-*/output/`. Legacy finalization
+keeps this batch output. For an AF3 + ESMFold2 screen with one retained
+structure/sidecar per design, use `score.output_layout: flat` as described in
+the [README](../README.md#prediction-trimmed-design-vs-full-length-target).
+Per-design failures appear in the prediction status and scores.
 
 The legacy `esmfold2` configuration continues to run ESMFold v1.
 

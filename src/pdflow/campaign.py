@@ -84,6 +84,37 @@ def _choose_boltzgen_files(files: list[Path]) -> list[Path]:
     return files
 
 
+def _cyclic_peptide_bonds(path: Path, chains: list[str]) -> dict[str, str]:
+    if path.suffix.lower() != ".cif":
+        return {}
+    try:
+        import gemmi
+    except ImportError as exc:
+        raise RuntimeError("Gemmi is required to preserve mmCIF cyclic-peptide bonds") from exc
+    structure = gemmi.read_structure(str(path))
+    result: dict[str, str] = {}
+    for connection in structure.connections:
+        if connection.type != gemmi.ConnectionType.Covale:
+            continue
+        first, second = connection.partner1, connection.partner2
+        if first.chain_name != second.chain_name or first.chain_name not in chains:
+            continue
+        atoms = {first.atom_name, second.atom_name}
+        if atoms != {"N", "C"}:
+            continue
+        chain = structure[0][first.chain_name]
+        residues = list(chain)
+        positions = {residue.seqid.num: index + 1 for index, residue in enumerate(residues)}
+        first_position = positions.get(first.res_id.seqid.num)
+        second_position = positions.get(second.res_id.seqid.num)
+        if {first_position, second_position} != {1, len(residues)}:
+            continue
+        c_position = first_position if first.atom_name == "C" else second_position
+        n_position = first_position if first.atom_name == "N" else second_position
+        result[first.chain_name] = f"{first.chain_name}:{c_position}:C:{n_position}:N"
+    return result
+
+
 def ingest_backbones(
     root: Path,
     *,
@@ -119,6 +150,7 @@ def ingest_backbones(
         array = structures.load_structure_file(target)
         chains = structures.chain_ids(array)
         sequences = {chain: structures.chain_sequence(array, chain) for chain in chains}
+        cyclic_bonds = _cyclic_peptide_bonds(target, chains)
         sequence_less = all(_looks_sequence_less(seq) for seq in sequences.values())
         record = {
             "backbone_id": identifier,
@@ -127,6 +159,7 @@ def ingest_backbones(
             "path": str(target.relative_to(root)),
             "chains": chains,
             "sequences": sequences,
+            "cyclic_bonds": cyclic_bonds,
             "needs_seqdesign": sequence_less,
             "seq_ids": [],
         }
@@ -143,6 +176,7 @@ def ingest_backbones(
                             backbone=identifier,
                             designer=designer,
                             method=method or designer,
+                            cyclic=cyclic_bonds.get(chain, ""),
                         ),
                         sequences[chain],
                     )
@@ -189,6 +223,7 @@ def register_sequences(
                     backbone=backbone["backbone_id"],
                     designer=backbone.get("designer", ""),
                     method=method,
+                    cyclic=backbone.get("cyclic_bonds", {}).get(chain, ""),
                 ),
                 sequence,
             )

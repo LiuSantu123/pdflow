@@ -35,9 +35,11 @@ def _limited_msa(source: Path, msa_dir: Path, limit: int) -> Path:
 
 def write_input(job: Job, path: Path, msa_dir: Path | None, max_msa_sequences: int | None = None) -> None:
     entities = []
+    entity_ids: dict[str, str] = {}
     if not job.chains or len({chain.id for chain in job.chains}) != len(job.chains):
         raise ValueError(f"{job.name}: OpenDDE requires nonempty, distinct chain IDs")
     for index, chain in enumerate(job.chains):
+        entity_ids[chain.id] = str(index + 1)
         entry: dict[str, Any] = {"count": 1, "id": [chain.id]}
         if chain.kind == "ligand":
             ligand = chain.smiles or (f"CCD_{chain.ccd[0]}" if len(chain.ccd) == 1 else "")
@@ -59,8 +61,24 @@ def write_input(job: Job, path: Path, msa_dir: Path | None, max_msa_sequences: i
                 alignment.write_text(f">query\n{chain.sequence}\n", encoding="utf-8")
             entry["unpairedMsaPath"] = str(alignment)
         entities.append({kind: entry})
-    path.write_text(json.dumps([{"name": job.name, "modelSeeds": [job.seed], "sequences": entities}]),
-                    encoding="utf-8")
+    record: dict[str, Any] = {"name": job.name, "modelSeeds": [job.seed], "sequences": entities}
+    bonds = []
+    for chain in job.chains:
+        for bond in chain.covalent_bonds:
+            if len(bond) != 2:
+                raise ValueError(f"{job.name}: covalent bonds must have two atom endpoints")
+            first, second = bond
+            bonds.append({
+                "entity1": entity_ids[first["chain_id"]],
+                "position1": str(first["res_id"]),
+                "atom1": first["atom_name"],
+                "entity2": entity_ids[second["chain_id"]],
+                "position2": str(second["res_id"]),
+                "atom2": second["atom_name"],
+            })
+    if bonds:
+        record["covalent_bonds"] = bonds
+    path.write_text(json.dumps([record]), encoding="utf-8")
 
 
 def sample_files(folder: Path, name: str, rank: int) -> tuple[Path, Path, Path]:

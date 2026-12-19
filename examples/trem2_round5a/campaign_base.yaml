@@ -1,0 +1,12 @@
+campaign: tr2_production_B2_L18_seed1216018
+design:
+  engine: rfd4
+  input: inputs
+  seed: 1216018
+  num_designs: 392
+  extra:
+  - num_replicates=392
+  - batch_size=4
+  - num_workers=0
+  - prevalidate_inputs=true
+  - compress_outputs=false

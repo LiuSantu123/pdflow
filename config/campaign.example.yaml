@@ -16,9 +16,9 @@ targets:
   T1:
     full: inputs/target_full.cif
     trimmed: inputs/target_trim.cif
-    # a3m/stockholm; copied to each predictor's required layout automatically.
+    # A3M; the first sequence must match the prediction chain for AF3.
     msa: inputs/target.a3m
-    templates: []            # AF3 only: [{mmcif: ..., queryIndices: [...], templateIndices: [...]}]
+    templates: []            # AF3 only: [{mmcifPath: inputs/hit.cif, queryIndices: [...], templateIndices: [...]}]
     design_chain: B          # chain name inside the design backbone
     predict_chain: B         # chain name in the prediction job
     # kind: protein          # optional: protein | dna | rna (auto-detected)
@@ -28,6 +28,12 @@ ligands: []                  # [{id: C, ccd: [ATP]}] or [{id: C, smiles: ...}]
 score:
   predictors: [af3, boltz2, protenix2, opendde, mol1, esmfold2]
   default: af3
+  # For an AF3 + ESMFold2 screen: predictors: [af3, esmfold2_overlay]
+  # binder_chain: C         # optional: screen by target–binder iPTM
+  # output_layout: flat    # AF3 / ESMFold2 overlay only
+  # rank_by: ipsae         # optional, requires binder_chain and validated full PAE
+  # ipsae_pae_cutoff: 10.0 # local default in Å; not an announced competition setting
+  # ipsae_report_cutoffs: [10.0, 15.0, 20.0] # default, Å; primary cutoff always included
   # Chains compared against the design backbone with US-align.
   align_chains: [A]
   motif: null                # [{chain: A, res_ids: [45, 46, 47]}] for enzyme/motif RMSD
